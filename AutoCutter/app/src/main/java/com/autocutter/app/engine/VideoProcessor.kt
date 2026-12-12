@@ -17,6 +17,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import java.util.Locale
 import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
@@ -68,7 +69,6 @@ class VideoProcessor(private val context: Context) {
             val outputDir = File(context.cacheDir, "rendered_${System.currentTimeMillis()}").apply { mkdirs() }
             val resultClips = mutableListOf<OutputClip>()
 
-            // Подготовка шрифта для drawtext (стандартный системный шрифт Android)
             val fontPath = listOf(
                 "/system/fonts/Roboto-Bold.ttf",
                 "/system/fonts/NotoSans-Bold.ttf",
@@ -83,7 +83,7 @@ class VideoProcessor(private val context: Context) {
                 val actualClipDuration = min(clipLen, effectiveTotalDuration - (i * clipLen))
                 val outFile = File(outputDir, "part_${clipNum}_of_${totalClips}.mp4")
 
-                val command = buildFfmpegCommand(
+                val args = buildFfmpegArgs(
                     sourcePath = sourceFile.absolutePath,
                     outputPath = outFile.absolutePath,
                     startSec = startSourceSec,
@@ -94,7 +94,7 @@ class VideoProcessor(private val context: Context) {
                     config = config
                 )
 
-                val session = FFmpegKit.execute(command)
+                val session = FFmpegKit.executeWithArguments(args.toTypedArray())
                 if (!ReturnCode.isSuccess(session.returnCode) || !outFile.exists()) {
                     return@withContext Result.failure(
                         RuntimeException("Ошибка FFmpeg на части $clipNum: ${session.failStackTrace ?: session.logsAsString}")
@@ -111,7 +111,9 @@ class VideoProcessor(private val context: Context) {
         }
     }
 
-    private fun buildFfmpegCommand(
+    private fun fmt(value: Float): String = String.format(Locale.US, "%.2f", value)
+
+    private fun buildFfmpegArgs(
         sourcePath: String,
         outputPath: String,
         startSec: Float,
@@ -120,111 +122,121 @@ class VideoProcessor(private val context: Context) {
         totalClips: Int,
         fontPath: String,
         config: CutConfig
-    ): String {
+    ): List<String> {
         val args = mutableListOf<String>()
-        args += listOf("-y", "-ss", "%.2f".format(startSec), "-t", "%.2f".format(clipDurationSec * config.speedMultiplier))
-        args += listOf("-i", ""$sourcePath"")
+        val sourceSliceDuration = clipDurationSec * config.speedMultiplier
 
-        val hasBanner = config.banner.enabled && !config.banner.bannerLocalPath.isNullOrBlank() && File(config.banner.bannerLocalPath).exists()
+        args.addAll(
+            listOf(
+                "-y",
+                "-ss", fmt(startSec),
+                "-t", fmt(sourceSliceDuration),
+                "-i", sourcePath
+            )
+        )
+
+        val bannerPath = config.banner.bannerLocalPath
+        val hasBanner = config.banner.enabled && !bannerPath.isNullOrBlank() && File(bannerPath).exists()
         if (hasBanner) {
-            args += listOf("-ignore_loop", "0", "-i", ""${config.banner.bannerLocalPath}"")
+            args.addAll(listOf("-ignore_loop", "0", "-i", bannerPath))
         }
 
         val filters = mutableListOf<String>()
         var currentVideoLabel = "[0:v]"
 
-        // 1. Ускорение и зеркалирование
         val baseOps = mutableListOf<String>()
         if (config.speedMultiplier != 1.0f) {
-            baseOps += "setpts=PTS/${"%.2f".format(config.speedMultiplier)}"
+            baseOps.add("setpts=PTS/${fmt(config.speedMultiplier)}")
         }
         if (config.mirrorHorizontal) {
-            baseOps += "hflip"
+            baseOps.add("hflip")
         }
         if (baseOps.isNotEmpty()) {
-            filters += "${currentVideoLabel}${baseOps.joinToString(",")}[v_base]"
+            filters.add("${currentVideoLabel}${baseOps.joinToString(",")}[v_base]")
             currentVideoLabel = "[v_base]"
         }
 
-        // 2. Формат кадра
         when (config.aspectMode) {
             AspectMode.VERTICAL_BLUR -> {
-                filters += "${currentVideoLabel}split=2[bg][fg]"
-                filters += "[bg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=25:5[bg_blur]"
-                filters += "[fg]scale=1080:-2:force_original_aspect_ratio=decrease[fg_scaled]"
-                filters += "[bg_blur][fg_scaled]overlay=(W-w)/2:(H-h)/2[v_aspect]"
+                filters.add("${currentVideoLabel}split=2[bg][fg]")
+                filters.add("[bg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=25:5[bg_blur]")
+                filters.add("[fg]scale=1080:-2:force_original_aspect_ratio=decrease[fg_scaled]")
+                filters.add("[bg_blur][fg_scaled]overlay=(W-w)/2:(H-h)/2[v_aspect]")
                 currentVideoLabel = "[v_aspect]"
             }
             AspectMode.VERTICAL_CROP -> {
-                filters += "${currentVideoLabel}scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920[v_aspect]"
+                filters.add("${currentVideoLabel}scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920[v_aspect]")
                 currentVideoLabel = "[v_aspect]"
             }
             AspectMode.SQUARE -> {
-                filters += "${currentVideoLabel}scale=1080:1080:force_original_aspect_ratio=increase,crop=1080:1080[v_aspect]"
+                filters.add("${currentVideoLabel}scale=1080:1080:force_original_aspect_ratio=increase,crop=1080:1080[v_aspect]")
                 currentVideoLabel = "[v_aspect]"
             }
             AspectMode.ORIGINAL -> {
-                filters += "${currentVideoLabel}scale=trunc(iw/2)*2:trunc(ih/2)*2[v_aspect]"
+                filters.add("${currentVideoLabel}scale=trunc(iw/2)*2:trunc(ih/2)*2[v_aspect]")
                 currentVideoLabel = "[v_aspect]"
             }
         }
 
-        // 3. Нумерация частей (текстовая плашка сверху/снизу)
         if (config.enableNumbering && config.headerTemplate.isNotBlank()) {
             val rawText = config.headerTemplate
                 .replace("{n}", clipIndex.toString())
                 .replace("{total}", totalClips.toString())
             val escapedText = escapeDrawtext(rawText)
             val yPos = if (config.headerPosition == HeaderPosition.TOP) "64" else "H-th-72"
-            filters += "${currentVideoLabel}drawtext=fontfile='$fontPath':text='$escapedText':fontcolor=${config.headerTextColor}:fontsize=54:box=1:boxcolor=${config.headerBgColor}:boxborderw=22:x=(w-text_w)/2:y=$yPos[v_text]"
+            filters.add(
+                "${currentVideoLabel}drawtext=fontfile='$fontPath':text='$escapedText':fontcolor=${config.headerTextColor}:fontsize=54:box=1:boxcolor=${config.headerBgColor}:boxborderw=22:x=(w-text_w)/2:y=$yPos[v_text]"
+            )
             currentVideoLabel = "[v_text]"
         }
 
-        // 4. Прогресс-бар времени внизу клипа
         if (config.showProgressBar) {
-            val durStr = "%.2f".format(max(0.5f, clipDurationSec))
-            filters += "${currentVideoLabel}drawbox=x=0:y=ih-12:w='iw*(t/$durStr)':h=12:color=0x0A84FF@0.95:t=fill[v_bar]"
+            val durStr = fmt(max(0.5f, clipDurationSec))
+            filters.add(
+                "${currentVideoLabel}drawbox=x=0:y=ih-12:w='iw*(t/$durStr)':h=12:color=0x0A84FF@0.95:t=fill[v_bar]"
+            )
             currentVideoLabel = "[v_bar]"
         }
 
-        // 5. Рекламный баннер N раз за часть в выбранную позицию
         if (hasBanner) {
             val count = config.banner.showCountPerClip.coerceIn(1, 5)
             val showDur = config.banner.durationPerShowSec.coerceIn(0.5f, clipDurationSec)
             val intervals = computeBannerIntervals(clipDurationSec, count, showDur)
 
             val enableExpr = intervals.joinToString("+") { (start, end) ->
-                "between(t,${"%.2f".format(start)},${"%.2f".format(end)})"
+                "between(t,${fmt(start)},${fmt(end)})"
             }
 
-            // Масштабируем баннер пропорционально ширине основного видео через scale2ref
-            val scaleRatio = "%.2f".format(config.banner.scalePercent.coerceIn(0.15f, 0.85f))
-            filters += "[1:v]${currentVideoLabel}scale2ref=w='main_w*$scaleRatio':h='ow/mdar'[banner_scaled][base_ref]"
-            filters += "[base_ref][banner_scaled]overlay=x=${config.banner.position.xExpr}:y=${config.banner.position.yExpr}:enable='$enableExpr':shortest=1[v_out]"
+            val scaleRatio = fmt(config.banner.scalePercent.coerceIn(0.15f, 0.85f))
+            filters.add("[1:v]${currentVideoLabel}scale2ref=w='main_w*$scaleRatio':h='ow/mdar'[banner_scaled][base_ref]")
+            filters.add(
+                "[base_ref][banner_scaled]overlay=x=${config.banner.position.xExpr}:y=${config.banner.position.yExpr}:enable='$enableExpr':shortest=1[v_out]"
+            )
             currentVideoLabel = "[v_out]"
         } else {
-            filters += "${currentVideoLabel}copy[v_out]"
+            filters.add("${currentVideoLabel}copy[v_out]")
         }
 
-        args += listOf("-filter_complex", ""${filters.joinToString(";")}"")
-        args += listOf("-map", ""[v_out]"", "-map", "0:a?")
+        args.addAll(listOf("-filter_complex", filters.joinToString(";")))
+        args.addAll(listOf("-map", "[v_out]", "-map", "0:a?"))
 
         if (config.speedMultiplier != 1.0f) {
-            args += listOf("-af", ""atempo=${"%.2f".format(config.speedMultiplier)}"")
+            args.addAll(listOf("-af", "atempo=${fmt(config.speedMultiplier)}"))
         }
 
-        args += listOf(
-            "-c:v", "libx264",
-            "-preset", "veryfast",
-            "-crf", "21",
-            "-pix_fmt", "yuv420p",
-            "-c:a", "aac",
-            "-b:a", "128k",
-            "-t", "%.2f".format(clipDurationSec),
-            ""$outputPath""
+        args.addAll(
+            listOf(
+                "-c:v", "mpeg4",
+                "-q:v", "3",
+                "-pix_fmt", "yuv420p",
+                "-c:a", "aac",
+                "-b:a", "128k",
+                "-t", fmt(clipDurationSec),
+                outputPath
+            )
         )
 
-        return args.joinToString(" ")
+        return args
     }
 
     private fun computeBannerIntervals(
