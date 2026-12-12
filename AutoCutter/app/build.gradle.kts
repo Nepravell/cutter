@@ -73,7 +73,7 @@ dependencies {
     implementation("androidx.media3:media3-ui:1.4.1")
 
     // FFmpegKit для локальной нарезки, текста, прогресс-бара и наложения баннеров
-    implementation("com.arthenica:ffmpeg-kit-full-gpl:6.0-2.LTS")
+    implementation("dev.ffmpegkit-maintained:ffmpeg-kit-full:8.1.7")
 
     // yt-dlp для скачивания видео с YouTube, TikTok, Instagram, VK и др.
     implementation("io.github.junkfood02.youtubedl-android:library:0.17.2")
